@@ -9,9 +9,30 @@ export const blocklyDraftCollection = 'blockly-drafts'
 export const publishedNodeCollection = 'published-nodes'
 export const blocklyCollections = [blocklyDraftCollection, publishedNodeCollection] as const
 
-type Draft = Row & { name: string; workspace: Input; revision: number }
-type Published = Row & { nodeId: string; name: string; version: number; draftRevision: number; compilerRevision: number; digest: string; program: BlocklyProgram }
-export type PublishedNodeSummary = { id: string; name: string; versions: number[] }
+/** A named field of a node's input or output object. Workflows offer these as sockets and as a field list. */
+export type PublishedNodePort = { key: string; type: 'number' | 'string' | 'boolean' | 'json'; label: string }
+type Ports = { inputs?: PublishedNodePort[]; outputs?: PublishedNodePort[] }
+type Draft = Row & Ports & { name: string; workspace: Input; revision: number }
+type Published = Row & Ports & { nodeId: string; name: string; version: number; draftRevision: number; compilerRevision: number; digest: string; program: BlocklyProgram }
+export type PublishedNodeSummary = { id: string; name: string; versions: number[]; ports: Record<number, Required<Ports>> }
+
+function readPorts(value: unknown, label: string): PublishedNodePort[] {
+  if (value === undefined || value === null) return []
+  if (!Array.isArray(value) || value.length > 24) throw new Error(`${label}最多 24 个`)
+  const keys = new Set<string>()
+  return value.map(item => {
+    const port = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>
+    const key = typeof port.key === 'string' ? port.key.trim() : ''
+    if (!/^[A-Za-z_][\w-]{0,63}$/u.test(key) || ['__proto__', 'prototype', 'constructor'].includes(key)) throw new Error(`${label}的键名无效：${key || '（空）'}`)
+    if (keys.has(key)) throw new Error(`${label}的键名重复：${key}`)
+    keys.add(key)
+    const type = port.type === 'number' || port.type === 'string' || port.type === 'boolean' ? port.type : 'json'
+    const text = typeof port.label === 'string' && port.label.trim() ? port.label.trim().slice(0, 64) : key
+    return { key, type, label: text }
+  })
+}
+
+const portsOf = (row: Ports): Required<Ports> => ({ inputs: readPorts(row.inputs, '输入字段'), outputs: readPorts(row.outputs, '输出字段') })
 export type PublishedNodes = ReturnType<typeof createPublishedNodes>
 
 function isNodeId(value: unknown): value is string {
@@ -85,9 +106,10 @@ export function createPublishedNodes(store: Store, dataDir: string) {
     list(): PublishedNodeSummary[] {
       const groups = new Map<string, PublishedNodeSummary>()
       for (const row of versions(store)) {
-        const group = groups.get(row.nodeId) ?? { id: row.nodeId, name: row.name, versions: [] }
+        const group = groups.get(row.nodeId) ?? { id: row.nodeId, name: row.name, versions: [], ports: {} }
         group.name = row.name
         group.versions.push(row.version)
+        try { group.ports[row.version] = portsOf(row) } catch { group.ports[row.version] = { inputs: [], outputs: [] } }
         groups.set(row.nodeId, group)
       }
       return [...groups.values()]
@@ -114,7 +136,7 @@ export function createBlocklyProjects(store: Store) {
   function summary(draft: Draft) {
     return { id: draft.id, name: draft.name, revision: draft.revision, versions: versions(store, draft.id).map(row => row.version) }
   }
-  function describe(draft: Draft) { return { ...summary(draft), workspace: copyBlocklyWorkspace(draft.workspace) } }
+  function describe(draft: Draft) { return { ...summary(draft), ...portsOf(draft), workspace: copyBlocklyWorkspace(draft.workspace) } }
 
   return {
     list() {
@@ -128,10 +150,11 @@ export function createBlocklyProjects(store: Store) {
       const name = typeof input.name === 'string' ? input.name.trim() : ''
       if (!isName(name)) throw new Error('请输入有效的 Blockly 草稿名称')
       const workspace = copyBlocklyWorkspace(input.workspace)
+      const ports = portsOf(input as Ports)
       return store.transaction(() => {
         const previous = input.id === undefined ? undefined : getDraft(input.id)
         if (previous && input.revision !== previous.revision) throw new Error('草稿已修改，请重新加载当前版本')
-        const row = store.put<Draft>(blocklyDraftCollection, { id: previous?.id ?? randomUUID(), name, workspace, revision: (previous?.revision ?? 0) + 1 })
+        const row = store.put<Draft>(blocklyDraftCollection, { id: previous?.id ?? randomUUID(), name, workspace, ...ports, revision: (previous?.revision ?? 0) + 1 })
         return describe(row)
       })
     },
@@ -141,13 +164,14 @@ export function createBlocklyProjects(store: Store) {
         if (input.revision !== draft.revision) throw new Error('草稿已修改，请先保存并确认当前版本')
         const { program, digest } = render(compileBlocklyWorkspace(draft.workspace))
         const previous = versions(store, draft.id)
+        const ports = portsOf(draft)
         const existing = previous.find(row => row.draftRevision === draft.revision && row.digest === digest)
         if (existing) return { id: draft.id, name: existing.name, version: existing.version }
         const version = (previous.at(-1)?.version ?? 0) + 1
         const id = recordId(draft.id, version)
         if (store.get(publishedNodeCollection, id)) throw new Error('发布节点的版本记录冲突')
         store.put<Published>(publishedNodeCollection, { id, nodeId: draft.id, name: draft.name, version,
-          draftRevision: draft.revision, compilerRevision: blocklyCompilerRevision, digest, program })
+          draftRevision: draft.revision, compilerRevision: blocklyCompilerRevision, digest, program, ...ports })
         return { id: draft.id, name: draft.name, version }
       })
     },
