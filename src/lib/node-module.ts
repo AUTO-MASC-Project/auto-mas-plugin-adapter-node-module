@@ -31,6 +31,7 @@ async function prepare(input: Input) {
 
 export const nodeModule: AdapterSpec = {
   id: 'node-module', title: 'Node.js 工作流节点', description: '执行本机 JavaScript 模块和 Blockly 发布的节点。', group: '通用',
+  isolation: { mode: 'arguments' },
   hostedScriptFields: ['modulePath'],
   scriptFields: [
     { key: 'modulePath', label: 'Node.js 模块', kind: 'hostpath', required: true, hint: '选择受信任的模块。它以 AUTO-MASC 后端账户的权限运行。' },
