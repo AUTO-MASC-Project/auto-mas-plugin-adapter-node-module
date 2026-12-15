@@ -35,7 +35,7 @@ export const nodeModule: AdapterSpec = {
   hostedScriptFields: ['modulePath'],
   scriptFields: [
     { key: 'modulePath', label: 'Node.js 模块', kind: 'hostpath', required: true, hint: '选择受信任的模块。它以 AUTO-MASC 后端账户的权限运行。' },
-    { key: 'nodeInput', label: '节点输入（JSON）', kind: 'textarea', hint: '传入模块的 input 参数。' },
+    { key: 'nodeInput', label: '节点输入（JSON）', kind: 'json', hint: '传入模块的 input 参数。' },
   ],
   prepare,
   async validateRun(script) { await prepare({ ...script, ...script.adapterConfig as Input | undefined }) },
