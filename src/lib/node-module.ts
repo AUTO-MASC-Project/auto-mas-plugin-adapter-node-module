@@ -43,7 +43,9 @@ export const nodeModule: AdapterSpec = {
     const { modulePath, nodeInput } = await prepare({ ...script, ...script.adapterConfig as Input | undefined })
     signal.throwIfAborted()
     await new Promise<void>((resolve, reject) => {
-      const child = fork(new URL('./node-module-worker.ts', import.meta.url), [], {
+      // Source runs load the .ts worker; the published build only ships the compiled .js next to this file.
+      const worker = new URL(`./node-module-worker${import.meta.url.endsWith('.ts') ? '.ts' : '.js'}`, import.meta.url)
+      const child = fork(worker, [], {
         cwd: dirname(modulePath), detached: process.platform !== 'win32', windowsHide: true,
         env: process.versions.electron ? { ...process.env, ELECTRON_RUN_AS_NODE: '1' } : process.env,
         execArgv: [], stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
