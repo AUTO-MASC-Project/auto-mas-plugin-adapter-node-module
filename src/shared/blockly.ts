@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { link, lstat, mkdir, open, readFile, realpath, unlink } from 'node:fs/promises'
 import { join, relative } from 'node:path'
 import { blocklyCompilerRevision, compileBlocklyWorkspace, copyBlocklyWorkspace, emitBlocklyModule, validateBlocklyProgram, type BlocklyProgram } from './blockly-compiler.ts'
-import type { Row, Store } from '@auto-mas/plugin-sdk/server/storage'
+import type { DatabaseTransaction, MasDatabase, Row } from '@auto-mas/plugin-sdk/server/database'
 import type { Input } from '@auto-mas/plugin-sdk/server/ui'
 
 export const blocklyDraftCollection = 'blockly-drafts'
@@ -15,6 +15,13 @@ type Ports = { inputs?: PublishedNodePort[]; outputs?: PublishedNodePort[] }
 type Draft = Row & Ports & { name: string; workspace: Input; revision: number }
 type Published = Row & Ports & { nodeId: string; name: string; version: number; draftRevision: number; compilerRevision: number; digest: string; program: BlocklyProgram }
 export type PublishedNodeSummary = { id: string; name: string; versions: number[]; ports: Record<number, Required<Ports>> }
+
+declare module '@auto-mas/plugin-sdk/server/database' {
+  interface MasTables {
+    'blockly-drafts': Draft
+    'published-nodes': Published
+  }
+}
 
 function readPorts(value: unknown, label: string): PublishedNodePort[] {
   if (value === undefined || value === null) return []
@@ -55,9 +62,9 @@ function isPublished(row: Published | undefined): row is Published {
     && typeof row.digest === 'string' && /^[a-f0-9]{64}$/u.test(row.digest)
 }
 
-function versions(store: Store, id?: string) {
-  return store.list<Published>(publishedNodeCollection).filter(row => isPublished(row) && (id === undefined || row.nodeId === id))
-    .sort((left, right) => left.version - right.version)
+async function versions(source: Pick<DatabaseTransaction, 'list'>, id?: string) {
+  const rows = await source.list(publishedNodeCollection, id === undefined ? undefined : { where: { nodeId: id } })
+  return rows.filter(row => isPublished(row) && (id === undefined || row.nodeId === id)).sort((left, right) => left.version - right.version)
 }
 
 function render(program: unknown) {
@@ -101,11 +108,11 @@ async function resolveModule(dataDir: string, digest: string, source: string) {
   } finally { await unlink(temporary) }
 }
 
-export function createPublishedNodes(store: Store, dataDir: string) {
+export function createPublishedNodes(database: MasDatabase, dataDir: string) {
   return {
-    list(): PublishedNodeSummary[] {
+    async list(): Promise<PublishedNodeSummary[]> {
       const groups = new Map<string, PublishedNodeSummary>()
-      for (const row of versions(store)) {
+      for (const row of await versions(database)) {
         const group = groups.get(row.nodeId) ?? { id: row.nodeId, name: row.name, versions: [], ports: {} }
         group.name = row.name
         group.versions.push(row.version)
@@ -116,7 +123,7 @@ export function createPublishedNodes(store: Store, dataDir: string) {
     },
     async resolve(id: string, version: number): Promise<{ modulePath: string; name: string }> {
       if (!isNodeId(id) || !isVersion(version)) throw new Error('发布节点或版本无效')
-      const row = store.get<Published>(publishedNodeCollection, recordId(id, version))
+      const row = await database.get(publishedNodeCollection, recordId(id, version))
       if (!isPublished(row)) throw new Error('发布节点不存在或编译版本不受支持')
       const { source, digest } = render(row.program)
       if (digest !== row.digest) throw new Error('发布节点的内容校验失败')
@@ -126,51 +133,55 @@ export function createPublishedNodes(store: Store, dataDir: string) {
   }
 }
 
-export function createBlocklyProjects(store: Store) {
-  function getDraft(id: unknown): Draft {
+export function createBlocklyProjects(database: MasDatabase) {
+  type Reader = Pick<DatabaseTransaction, 'get' | 'list'>
+  async function getDraft(source: Reader, id: unknown): Promise<Draft> {
     if (!isNodeId(id)) throw new Error('Blockly 草稿 ID 无效')
-    const draft = store.get<Draft>(blocklyDraftCollection, id)
+    const draft = await source.get(blocklyDraftCollection, id)
     if (!draft || !isName(draft.name) || !isVersion(draft.revision)) throw new Error('Blockly 草稿不存在或内容无效')
     return draft
   }
-  function summary(draft: Draft) {
-    return { id: draft.id, name: draft.name, revision: draft.revision, versions: versions(store, draft.id).map(row => row.version) }
+  async function summary(source: Reader, draft: Draft) {
+    return { id: draft.id, name: draft.name, revision: draft.revision, versions: (await versions(source, draft.id)).map(row => row.version) }
   }
-  function describe(draft: Draft) { return { ...summary(draft), ...portsOf(draft), workspace: copyBlocklyWorkspace(draft.workspace) } }
+  async function describe(source: Reader, draft: Draft) {
+    return { ...await summary(source, draft), ...portsOf(draft), workspace: copyBlocklyWorkspace(draft.workspace) }
+  }
 
   return {
-    list() {
-      return store.list<Draft>(blocklyDraftCollection)
-        .filter(draft => isNodeId(draft.id) && isName(draft.name) && isVersion(draft.revision))
-        .map(summary)
+    async list() {
+      const drafts = (await database.list(blocklyDraftCollection)).filter(draft => isNodeId(draft.id) && isName(draft.name) && isVersion(draft.revision))
+      const published = await versions(database)
+      return drafts.map(draft => ({ id: draft.id, name: draft.name, revision: draft.revision,
+        versions: published.filter(row => row.nodeId === draft.id).map(row => row.version) }))
     },
-    get(id: unknown) { return describe(getDraft(id)) },
+    async get(id: unknown) { return describe(database, await getDraft(database, id)) },
     preview(workspace: unknown) { return { source: render(compileBlocklyWorkspace(workspace)).source } },
-    save(input: Input) {
+    async save(input: Input) {
       const name = typeof input.name === 'string' ? input.name.trim() : ''
       if (!isName(name)) throw new Error('请输入有效的 Blockly 草稿名称')
       const workspace = copyBlocklyWorkspace(input.workspace)
       const ports = portsOf(input as Ports)
-      return store.transaction(() => {
-        const previous = input.id === undefined ? undefined : getDraft(input.id)
+      return database.transaction(async tx => {
+        const previous = input.id === undefined ? undefined : await getDraft(tx, input.id)
         if (previous && input.revision !== previous.revision) throw new Error('草稿已修改，请重新加载当前版本')
-        const row = store.put<Draft>(blocklyDraftCollection, { id: previous?.id ?? randomUUID(), name, workspace, ...ports, revision: (previous?.revision ?? 0) + 1 })
-        return describe(row)
+        const row = await tx.put(blocklyDraftCollection, { id: previous?.id ?? randomUUID(), name, workspace, ...ports, revision: (previous?.revision ?? 0) + 1 })
+        return describe(tx, row)
       })
     },
-    publish(input: Input) {
-      return store.transaction(() => {
-        const draft = getDraft(input.id)
+    async publish(input: Input) {
+      return database.transaction(async tx => {
+        const draft = await getDraft(tx, input.id)
         if (input.revision !== draft.revision) throw new Error('草稿已修改，请先保存并确认当前版本')
         const { program, digest } = render(compileBlocklyWorkspace(draft.workspace))
-        const previous = versions(store, draft.id)
+        const previous = await versions(tx, draft.id)
         const ports = portsOf(draft)
         const existing = previous.find(row => row.draftRevision === draft.revision && row.digest === digest)
         if (existing) return { id: draft.id, name: existing.name, version: existing.version }
         const version = (previous.at(-1)?.version ?? 0) + 1
         const id = recordId(draft.id, version)
-        if (store.get(publishedNodeCollection, id)) throw new Error('发布节点的版本记录冲突')
-        store.put<Published>(publishedNodeCollection, { id, nodeId: draft.id, name: draft.name, version,
+        if (await tx.get(publishedNodeCollection, id)) throw new Error('发布节点的版本记录冲突')
+        await tx.put(publishedNodeCollection, { id, nodeId: draft.id, name: draft.name, version,
           draftRevision: draft.revision, compilerRevision: blocklyCompilerRevision, digest, program, ...ports })
         return { id: draft.id, name: draft.name, version }
       })
