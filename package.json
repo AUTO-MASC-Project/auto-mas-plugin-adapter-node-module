@@ -30,7 +30,7 @@
   "publishConfig": {
     "access": "public"
   },
-  "description": "AUTO-MAS node-module Cordis component",
+  "description": "MASzuran node-module Cordis component",
   "mas": {
     "hidden": false,
     "category": "adapter",
