@@ -53,6 +53,7 @@
   "scripts": {
     "build": "node build.mjs",
     "typecheck": "tsc -p tsconfig.json",
+    "test": "node --test \"test/*.test.ts\"",
     "prepack": "node build.mjs"
   },
   "devDependencies": {
